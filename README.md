@@ -1,106 +1,123 @@
-# Quantum vs. Classical Machine Learning for Molecular Biodegradability Screening (QSAR)
+# Quantum vs. Classical ML for Molecular Biodegradability Screening (QSAR)
 
-A reproducible, end-to-end benchmarking study evaluating three Quantum Machine Learning paradigms—**Quantum Support Vector Machines (QSVM)**, **Pure Variational Quantum Neural Networks (QNN)**, and **Hybrid Quantum-Classical Neural Networks (HQNN)**—against tuned classical baselines (**SVM-RBF** and **MLP**) on real-world chemical biodegradability data under a strict **environmental safety screening policy (`FPR <= 1%`)**.
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.6%20(CUDA)-EE4C2C?logo=pytorch&logoColor=white)
+![PennyLane](https://img.shields.io/badge/PennyLane-0.45-19B37B)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-1.10-F7931E?logo=scikit-learn&logoColor=white)
 
----
+A reproducible, leak-free ML benchmarking study comparing three Quantum Machine Learning paradigms—**QSVM**, **Pure QNN**, and **Hybrid QNN (HQNN)**—against tuned classical baselines (**SVM-RBF** and **MLP**) on real chemical biodegradability data under a strict **environmental safety constraint (`FPR ≤ 1%`)**.
 
-## 1. Motivation & Domain Problem (REACH / OECD 301)
-
-Under chemical regulations such as the EU's **REACH** framework (based on **OECD 301** protocols), manufacturers must prove that new compounds are **Ready Biodegradable (`RB`)** before large-scale commercialization. Standard wet-lab bacterial degradation assays require **28 days** per compound and carry significant operational costs.
-
-*In-silico* **QSAR (Quantitative Structure-Activity Relationship)** models predict biodegradability in milliseconds from molecular descriptors. However, misclassification costs are strongly **asymmetric**:
-- **False Positive (`NRB` predicted as `RB` — Critical Hazard):** Approving a persistent pollutant as biodegradable poses severe ecological and regulatory risks.
-- **False Negative (`RB` predicted as `NRB` — Acceptable Cost):** Routing a biodegradable candidate to standard 28-day laboratory verification only adds manageable testing effort.
-
-### Research Questions
-1. Can **QSVM**, **QNN**, and **HQNN** compete with tuned classical baselines on a 41-descriptor molecular dataset in both standard classification and strict safety screening (**Recall@1%FPR**)?
-2. How does the qubit dimensionality bottleneck affect performance: **unsupervised linear compression (PCA-10)** in pure quantum models vs. **supervised nonlinear compression (41D classical encoder)** in a hybrid architecture?
-3. Does an embedded 10-qubit layer (`qml.qnn.TorchLayer`) provide measurable generalization benefits over an identical classical twin, and at what computational cost?
+> **TL;DR — Main Engineering Findings (211 Held-Out Test Compounds)**
+> - **Classical models win on standard accuracy & speed:** `SVM-RBF (PCA-10)` reaches **87.68% Accuracy** (`F1 = 0.8243`) in **0.04 s**, and `SVM-RBF (41D)` leads global ranking (**`ROC-AUC = 0.9401`**) in **0.06 s**—orders of magnitude faster than 10-qubit simulations.
+> - **HQNN is the strongest default quantum model:** Using all 41 descriptors, `HQNN` achieves **84.83% Accuracy** (`ROC-AUC = 0.9154`, beating classical `MLP`) with the shallowest circuit (**depth 18, 50 gates**). A controlled ablation proves its 60-parameter quantum layer acts as an **implicit regularizer** (**+1.89 pp Accuracy** over an identical classical twin), at a **~71× simulation slowdown**.
+> - **Strict safety screening (`FPR ≤ 1%`) exposes neural tail overconfidence:** Only **QSVM** and **Pure QNN** respect the 1% Test FPR ceiling (**1 FP / 140 persistent pollutants = 0.71% FPR**), with `QSVM` safely avoiding **9.95%** of 28-day lab assays at **95.24% Precision**. All neural models (`MLP`: 5.71%, `HQNN`: 2.86%) and classical RBF-SVMs (2.14%–4.29%) exceeded 1%.
 
 ---
 
-## 2. Dataset & Leak-Free Engineering Protocol
+## 1. Real-World Motivation (REACH / OECD 301)
+
+Under chemical regulations like the EU's **REACH** framework (**OECD 301** protocols), manufacturers must prove that new compounds are **Ready Biodegradable (`RB`)** via **28-day wet-lab bacterial assays**. *In-silico* **QSAR** models predict biodegradability in milliseconds from molecular descriptors, but face strongly **asymmetric error costs**:
+
+- **False Positive (`NRB` → `RB`, Critical Hazard):** Approving a persistent pollutant as biodegradable creates direct ecological and regulatory risk.
+- **False Negative (`RB` → `NRB`, Acceptable Cost):** Sending a biodegradable molecule to standard 28-day lab verification only incurs routine testing cost.
+
+This project benchmarks how quantum, hybrid, and classical models trade off **predictive accuracy**, **extreme-tail safety calibration (`FPR ≤ 1%`)**, and **computational/hardware cost**.
+
+---
+
+## 2. Pipeline & Engineering Rigor
 
 - **Dataset:** [UCI QSAR Biodegradation (ID: 254)](https://archive.ics.uci.edu/ml/datasets/QSAR+biodegradation) (Mansouri et al., *JCIM* 2013).
-- **Data Audit:** `1,055` raw compounds $\times$ `41` molecular descriptors (`0` missing values). **`3` exact duplicates** were removed *before* splitting to prevent leakage, leaving **`1,052` clean compounds**: `698` `NRB` (`66.35%`) and `354` `RB` (`33.65%`).
-- **Reproducible Split (`SEED = 42`, stratified):** `683` Train (`64.92%`) / `158` Validation (`15.02%`) / `211` Test (`20.06%`).
-- **Dual Input Branches (fitted strictly on Train):**
-  - **Full Standardized Branch (`41D`):** Used by `HQNN`, `SVM-RBF (41D)`, and `MLP (41D)`.
-  - **Quantum Branch (`PCA-10` scaled to $[0, \pi]$):** `N_QUBITS = 10` empirically selected across $k \in \{4, 6, 8, 10, 12\}$ as the best accuracy-vs-simulation trade-off, retaining **`74.91%`** of variance.
-- **Two-Stage Decision Policy (Zero Test Leakage):**
-  1. **Model Selection:** Architectures and hyperparameters are tuned strictly on Validation (`Val F1-RB` + parsimony).
-  2. **Safety Threshold Calibration:** A global ceiling (`MAX_SAFE_FPR = 0.01`, at most `1` FP in Validation) is frozen for **all six models**, selecting $\tau^*$ to maximize Validation Recall within `Val FPR <= 1%` and applying it once to the held-out Test set.
+- **Leak-Free Cleaning & Split (`SEED = 42`):** `3` exact duplicates were removed *before* stratified splitting, leaving **`1,052` clean compounds × `41` descriptors** (`66.35% NRB` / `33.65% RB`), split into **683 Train / 158 Validation / 211 Test**.
+- **Empirical Qubit Selection:** Evaluating `k ∈ {4, 6, 8, 10, 12}` PCA components on Validation selected **`N_QUBITS = 10`** (`74.91%` retained variance, peak Validation F1 at `101 ms/step`), defining two clean input branches fitted strictly on Train:
+  - **Full `41D` standardized branch:** consumed by `HQNN`, `SVM-RBF (41D)`, and `MLP (41D)`.
+  - **`PCA-10` angular branch (`[0, π]`):** consumed by `QSVM`, `Pure QNN`, and `SVM-RBF (PCA-10)`.
+- **GPU-Vectorized Quantum Kernels:** Instead of slow pairwise circuit loops, `QSVM` computes statevectors once (`O(N)`) and evaluates the exact fidelity Gram matrix `K = |ΨΨ†|²` via PyTorch/CUDA matrix multiplication.
+- **Two-Stage Decision Protocol:**
+  1. **Model selection:** Architectures and hyperparameters are chosen strictly on Validation (`Val F1-RB` + parsimony).
+  2. **Frozen safety calibration:** For every model, the threshold `τ*` minimizing `FPR ≤ 1%` on Validation (at most 1 FP / 105 `NRB`) while maximizing Recall is frozen and evaluated **once** on Test.
 
 ---
 
 ## 3. Master Benchmark Results (Held-Out Test Set: 211 Compounds)
 
-### 3.1. Default Operating Point ($\tau = 0.50$) & Computational Cost
+### 3.1. Default Performance (`τ = 0.50`) & Computational Cost
 
-| Model | Family | Input | Acc | Bal Acc | F1 (`RB`) | ROC-AUC | PR-AUC | Def FP | Train (s) | Infer (ms) | Params (C / Q) | Circuit (Depth / Gates / `CNOT`) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **QSVM** | Quantum (Kernel) | PCA-10 | 0.8341 | 0.8472 | 0.7826 | 0.9093 | **0.8423** | 27 | 1.25 | 351.39 | 338 / 0 | 24 / 60 / 20 |
-| **QNN (`L=4`)** | Quantum (Pure) | PCA-10 | 0.7725 | 0.7800 | 0.7037 | 0.8771 | 0.7988 | 34 | 182.91 | 153.77 | 2 / 120 | 29 / 120 / 40 |
-| **HQNN** | Hybrid (Q+C) | 41D | **0.8483** | 0.8475 | **0.7895** | **0.9154** | 0.8176 | **21** | 55.00 | 141.73 | 1,769 / 60 | **18 / 50 / 20** |
-| **SVM-RBF (PCA-10)** | Classical | PCA-10 | **0.8768** | **0.8724** | **0.8243** | 0.9245 | 0.8178 | **16** | **0.04** | 7.28 | 280 / 0 | N/A |
-| **SVM-RBF (41D)** | Classical | 41D | 0.8626 | 0.8548 | 0.8027 | **0.9401** | **0.8976** | 17 | 0.06 | 13.94 | 440 / 0 | N/A |
-| **MLP (41D)** | Classical | 41D | 0.8436 | 0.8544 | 0.7925 | 0.9080 | 0.8058 | 25 | 0.70 | **0.68** | 1,337 / 0 | N/A |
+| Model | Input | Acc | F1 (`RB`) | ROC-AUC | Default FP | Train (s) | Infer (ms) | Params (C / Q) | Circuit Depth / Gates (`CNOT`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **QSVM** | PCA-10 | 0.8341 | 0.7826 | 0.9093 | 27 | 1.25 | 351.39 | 338 / 0 | 24 / 60 (20) |
+| **QNN (`L=4`)** | PCA-10 | 0.7725 | 0.7037 | 0.8771 | 34 | 182.91 | 153.77 | 2 / 120 | 29 / 120 (40) |
+| **HQNN** | 41D | **0.8483** | **0.7895** | **0.9154** | **21** | 55.00 | 141.73 | 1,769 / 60 | **18 / 50 (20)** |
+| **SVM-RBF (PCA-10)** | PCA-10 | **0.8768** | **0.8243** | 0.9245 | **16** | **0.04** | 7.28 | 280 / 0 | — |
+| **SVM-RBF (41D)** | 41D | 0.8626 | 0.8027 | **0.9401** | 17 | 0.06 | 13.94 | 440 / 0 | — |
+| **MLP (41D)** | 41D | 0.8436 | 0.7925 | 0.9080 | 25 | 0.70 | **0.68** | 1,337 / 0 | — |
 
-*Real QPU Scaling Note:* Executing `QSVM` on actual quantum hardware requires $O(N^2)$ (`232,903`) training circuit evaluations and $O(N_{\text{train}})$ (`144,113`) test evaluations, whereas `QNN` and `HQNN` scale as $O(1)$ circuit per test compound (`211` circuits).
+> *Real QPU Scaling Note:* Constructing the exact `QSVM` kernel matrix on real quantum hardware requires `O(N²)` (**232,903** training circuits and **144,113** test circuits), whereas `QNN` and `HQNN` scale as **`O(1)`** circuit per compound at inference (**211** test circuits).
 
-### 3.2. Strict Environmental Safety Screening (`Val FPR <= 1%` Policy Applied to Test)
+### 3.2. Strict Environmental Safety Screening (`Val FPR ≤ 1%` → Test)
 
-| Model | Input | Val $\tau^*$ | Test FP | Test FPR | Meets `<= 1%`? | Safe Prec | Safe Recall | Safe $F_{0.5}$ | Auto-Approved `RB` | Lab Tests Avoided |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **QSVM** | PCA-10 | 0.86 | **1** | **0.71%** | **YES** | **0.9524** | 0.2817 | 0.6452 | 20 / 71 | **9.95%** |
-| **QNN (`L=4`)** | PCA-10 | 0.85 | **1** | **0.71%** | **YES** | 0.9375 | 0.2113 | 0.5556 | 15 / 71 | 7.58% |
-| **HQNN** | 41D | 0.94 | 4 | 2.86% | NO | 0.8750 | 0.3944 | 0.7035 | 28 / 71 | 15.17% |
-| **SVM-RBF (PCA-10)** | PCA-10 | 0.73 | 6 | 4.29% | NO | 0.8636 | 0.5352 | 0.7692 | 38 / 71 | 20.85% |
-| **SVM-RBF (41D)** | 41D | 0.87 | 3 | 2.14% | NO | 0.9118 | 0.4366 | 0.7488 | 31 / 71 | 16.11% |
-| **MLP (41D)** | 41D | 0.91 | 8 | 5.71% | NO | 0.8462 | 0.6197 | 0.7885 | 44 / 71 | 24.64% |
+| Model | Input | Val `τ*` | Test FP | Test FPR | Meets `≤ 1%`? | Precision | Recall (`RB`) | Lab Tests Avoided |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **QSVM** | PCA-10 | 0.86 | **1** | **0.71%** | **YES** | **95.24%** | 28.17% (20/71) | **9.95%** |
+| **QNN (`L=4`)** | PCA-10 | 0.85 | **1** | **0.71%** | **YES** | 93.75% | 21.13% (15/71) | 7.58% |
+| **HQNN** | 41D | 0.94 | 4 | 2.86% | NO | 87.50% | 39.44% (28/71) | 15.17% |
+| **SVM-RBF (PCA-10)** | PCA-10 | 0.73 | 6 | 4.29% | NO | 86.36% | 53.52% (38/71) | 20.85% |
+| **SVM-RBF (41D)** | 41D | 0.87 | 3 | 2.14% | NO | 91.18% | 43.66% (31/71) | 16.11% |
+| **MLP (41D)** | 41D | 0.91 | 8 | 5.71% | NO | 84.62% | 61.97% (44/71) | 24.64% |
 
----
+### 3.3. Controlled Quantum-Layer Ablation (Does the 10-Qubit Layer Help?)
 
-## 4. Key Visual Findings
+Because `96.7%` of `HQNN` weights live in the classical encoder (`1,769` classical vs. `60` quantum), we trained an **identical Classical Twin** (`41 → 32 → 10 → 1`, same `LayerNorm`, `SiLU`, `Dropout=0.30`, `AdamW`, and seed) with only the 10-qubit `TorchLayer` removed:
 
-### Joint ROC & Precision-Recall Curves
-![ROC and Precision-Recall Curves](figures/10_master_roc_pr_curves.png)
+| Architecture | Params (C / Q) | Train (s) | Test Acc | Test F1 | ROC-AUC | Default FP | Safe FP (FPR) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **HQNN-Balanced (With 10Q)** | 1,769 / 60 | 50.88 | **0.8483** | **0.7895** | **0.9154** | **21** | **4 (2.86%)** |
+| **Classical Twin (No Q-Layer)** | 1,769 / 0 | **0.71** | 0.8294 | 0.7722 | 0.9142 | 26 | 6 (4.29%) |
 
-### Safety-Calibrated Test Confusion Matrices (`Val FPR <= 1%`)
-![Safety-Calibrated Confusion Matrices](figures/11_master_safety_confusion_matrices.png)
-
-### Performance vs. Training Cost & Safety Generalization Frontier
-![Performance vs Cost and Safety Frontier](figures/12_master_performance_vs_cost.png)
+Without the quantum layer, the Classical Twin overfits rapidly by epoch 5. The norm-preserving unitary `TorchLayer` acts as an **implicit regularizer** (+1.89 pp Accuracy, −5 default FP, −2 safety FP), though at a **71× classical simulation slowdown**.
 
 ---
 
-## 5. Key Takeaways
+## 4. Visual Analysis
 
-1. **Classical baselines dominate standard metrics and speed:** `SVM-RBF (PCA-10)` reaches the highest default Accuracy (`87.68%`, `F1 = 0.8243`) in `0.04 s`, while `SVM-RBF (41D)` leads global ranking (`ROC-AUC = 0.9401`, `PR-AUC = 0.8976`) in `0.06 s`—orders of magnitude faster than simulated quantum circuits.
-2. **Among quantum paradigms, `HQNN` leads default accuracy while `QSVM` leads safety calibration:**
-   - **HQNN (`41D`)** overcomes the PCA-10 bottleneck to achieve the best quantum default metrics (`84.83%` Acc, `0.9154` ROC-AUC, outperforming classical `MLP 41D` in Accuracy and ROC-AUC) with the shallowest NISQ-friendly circuit (`depth = 18`, `50` gates, `20 CNOTs`).
-   - **Controlled Ablation (HQNN vs. Identical Classical Twin):** Removing only the 10-qubit `TorchLayer` (`60` quantum params) from the exact same `1,769`-parameter encoder (`H=32`) causes rapid overfitting by epoch `5`, dropping Test Accuracy (`84.83%` $\to$ `82.94%`), F1 (`0.7895` $\to$ `0.7722`), and PR-AUC (`0.8176` $\to$ `0.8005`), and increasing False Positives (`21` $\to$ `26` default; `4` $\to$ `6` safety). The quantum layer acts as an **implicit unitary regularizer**, though at a **~70x+ classical simulation slowdown**.
-   - **QSVM (`PCA-10`)** achieves the **second-highest PR-AUC overall (`0.8423`)** and—alongside **Pure QNN (`L=4`)**—is one of only two models that strictly satisfies **`Test FPR <= 1%`** (`1 FP` out of `140` persistent compounds, **`0.71%` FPR**, **`95.24%` Precision**), safely avoiding `~10.0%` of total 28-day lab assays (`20/71` true `RB` auto-approved).
-3. **Tail overconfidence in high-capacity encoders:** All 41D neural models (`MLP`: `5.71%` FPR; `HQNN`: `2.86%` FPR) and classical RBF-SVMs (`2.14%–4.29%` FPR) exceeded the `1%` Test FPR ceiling, underscoring the need for explicit post-hoc calibration (e.g., conformal prediction or temperature scaling) on small validation tails (`105` `NRB` compounds).
+### Global Ranking — Test ROC & Precision-Recall Curves
+`SVM-RBF (41D)` leads global ranking (`AUC = 0.940`, `AP = 0.898`), while **`QSVM`** achieves the **second-highest Precision-Recall area overall (`AP = 0.842`)** by keeping near-perfect precision in the high-confidence left tail—where `HQNN` suffers an early drop due to neural overconfidence.
+
+![Joint ROC and Precision-Recall Curves](figures/10_master_roc_pr_curves.png)
+
+### Safety Screening Generalization — Test Confusion Matrices (`Val FPR ≤ 1%`)
+Green panels highlight the only two models that strictly satisfied `Test FPR ≤ 1%` (**QSVM** and **QNN**, `1 FP / 140 NRB = 0.71%`). All high-capacity 41D models and classical RBF-SVMs (orange) exceeded the 1% ceiling (`2.14%–5.71%`), showing the need for post-hoc probability calibration (e.g., conformal prediction) on small validation tails (`105 NRB`).
+
+![Safety-Calibrated Test Confusion Matrices](figures/11_master_safety_confusion_matrices.png)
+
+### Engineering Trade-Offs — Performance vs. Cost & Safety Frontier
+Classical baselines sit in the top-left corner (highest F1 in milliseconds, 2–3 orders of magnitude faster to train than simulated VQCs), while only `QSVM` and `QNN` stay inside the green safe zone (`Test FPR ≤ 1%`) on the right.
+
+![Performance vs Training Cost and Safety Frontier](figures/12_master_performance_vs_cost.png)
 
 ---
 
-## 6. Repository Structure & Reproducibility
+## 5. Key Engineering Takeaways & Limitations
+
+1. **Immediate production recommendation:** For real-world REACH pre-screening, **`SVM-RBF (41D)` paired with post-hoc probability calibration** offers the best mix of ranking quality (`ROC-AUC = 0.9401`) and millisecond latency.
+2. **Choosing within QML:** **`QSVM`** is the most reliable choice for conservative small-sample screening (`0.71%` Test FPR, `95.24%` Precision), whereas **`HQNN`** is the most scalable architecture for larger chemical libraries and near-term NISQ devices (`O(1)` inference, shallowest depth-18 circuit) once its tail overconfidence is calibrated.
+3. **Methodological limitations:** All quantum circuits were evaluated on a noiseless statevector simulator (`default.qubit`) without shot noise or gate decoherence, and metrics reflect a single fixed stratified split (`SEED = 42`) rather than repeated $k$-fold cross-validation.
+
+---
+
+## 6. Repository Structure & Quick Start
 
 ```text
 qml-molecular-biodegradation/
-├── QML_QSAR_Biodegradation.ipynb  # Self-contained, reproducible benchmark notebook
+├── QML_QSAR_Biodegradation.ipynb  # Self-contained benchmark notebook (Restart & Run All verified)
 ├── scripts/
-│   └── check_env.py               # Environment, CUDA, and dataset verification script
+│   └── check_env.py               # Hardware, CUDA, dependency, and dataset verification
 ├── data/
-│   └── qsar_biodegradation.csv    # Local reproducible copy of UCI dataset #254
-├── figures/                       # High-resolution (300 dpi) PNG benchmark figures
-├── report/                        # LaTeX technical report source (.tex, .bib)
-├── requirements.txt               # Pinned Python dependencies
+│   └── qsar_biodegradation.csv    # Reproducible local copy of UCI dataset #254
+├── figures/                       # High-resolution (300 dpi) benchmark figures
+├── requirements.txt               # Pinned dependencies
 └── README.md
 ```
-
-### Quick Start
 
 ```bash
 git clone https://github.com/JorgeCA05/qml-molecular-biodegradation.git
@@ -110,17 +127,18 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 
-# Verify hardware, dependencies, and dataset integrity
 python scripts/check_env.py
 ```
 
-Then open and run `QML_QSAR_Biodegradation.ipynb` top-to-bottom (*Restart & Run All*). All experiments were verified on **Python 3.12.2**, **PyTorch 2.6.0+cu124** (NVIDIA RTX 4060 Laptop GPU), **PennyLane 0.45.1**, and **scikit-learn 1.10.0**.
+Open `QML_QSAR_Biodegradation.ipynb` and run top-to-bottom (*Restart & Run All*). Verified on **Python 3.12.2**, **PyTorch 2.6.0+cu124** (NVIDIA RTX 4060 Laptop GPU), **PennyLane 0.45.1**, and **scikit-learn 1.10.0**.
 
 ---
 
 ## 7. References
 
-- Mansouri, K., Ringsted, T., Ballabio, D., Todeschini, R., & Consonni, V. (2013). *Quantitative Structure-Activity Relationship Models for Ready Biodegradability of Chemicals*. Journal of Chemical Information and Modeling, 53(4), 867–878.
-- Pérez-Salinas, A., Cervera-Lierta, A., Gil-Fuster, E., & Latorre, J. I. (2020). *Data re-uploading for a universal quantum classifier*. Quantum, 4, 226.
-- Cerezo, M., Sone, A., Volkoff, T., Cincio, L., & Coles, P. J. (2021). *Cost function dependent barren plateaus in shallow parametrized quantum circuits*. Nature Communications, 12, 1791.
-- Grant, E., Wossnig, L., Ostaszewski, M., & Benedetti, M. (2019). *An initialization strategy for addressing barren plateaus in parametrized quantum circuits*. Quantum, 3, 214.
+- Mansouri, K., et al. (2013). *Quantitative Structure-Activity Relationship Models for Ready Biodegradability of Chemicals*. JCIM, 53(4), 867–878.
+- Havlíček, V., et al. (2019). *Supervised learning with quantum-enhanced feature spaces*. Nature, 567, 209–212.
+- Shaydulin, R., & Wild, S. M. (2022). *Importance of kernel bandwidth in quantum machine learning*. Phys. Rev. A, 106, 042407.
+- Pérez-Salinas, A., et al. (2020). *Data re-uploading for a universal quantum classifier*. Quantum, 4, 226.
+- Cerezo, M., et al. (2021). *Cost function dependent barren plateaus in shallow parametrized quantum circuits*. Nature Communications, 12, 1791.
+- Grant, E., et al. (2019). *An initialization strategy for addressing barren plateaus in parametrized quantum circuits*. Quantum, 3, 214.
